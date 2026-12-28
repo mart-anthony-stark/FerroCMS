@@ -13,12 +13,12 @@ dotenvy = "0.15.7"
 indexmap = { version = "2.15.0", features = ["serde"] }
 jsonschema = { version = "0.67.0", default-features = false }
 rust_decimal = "1.43.0"
-sea-query = { version = "1.0.2", default-features = false, features = ["backend-postgres", "with-json", "with-chrono", "with-uuid", "with-rust_decimal"] }
-sea-query-sqlx = { version = "0.9.1", features = ["sqlx-postgres", "with-json", "with-chrono", "with-uuid", "with-rust_decimal"] }
+sea-query = { version = "1.0.2", default-features = false, features = ["backend-postgres", "backend-sqlite", "with-json", "with-chrono", "with-uuid", "with-rust_decimal"] }
+sea-query-sqlx = { version = "0.9.1", features = ["sqlx-postgres", "sqlx-sqlite", "with-json", "with-chrono", "with-uuid", "with-rust_decimal"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 slug = "0.1.6"
-sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "json", "chrono", "uuid", "rust_decimal"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "sqlite-bundled", "runtime-tokio", "tls-rustls", "json", "chrono", "uuid", "rust_decimal"] }
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tower-http = { version = "0.7.1", features = ["trace", "compression-gzip"] }

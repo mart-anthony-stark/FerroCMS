@@ -1,8 +1,9 @@
-//! Runs against a real PostgreSQL. Each test gets its own PostgreSQL schema in
-//! `FERRO_TEST_DATABASE_URL` (default `postgres://localhost/ferro_test`).
+//! Runs against real databases. Each test gets its own SQLite file, and its own
+//! PostgreSQL schema in `FERRO_TEST_DATABASE_URL` (default
+//! `postgres://localhost/ferro_test`).
 
 use std::{
-    env,
+    env, fs,
     str::FromStr,
     sync::{Arc, RwLock},
 };
@@ -12,27 +13,58 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
+use chrono::{DateTime, Utc};
 use ferro::{
     api::{self, AppState},
-    db::migrator,
+    db::{Database, migrator},
     schema::{parser, registry::SchemaRegistry},
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::{
-    AssertSqlSafe, PgPool,
+    AssertSqlSafe,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use tower::ServiceExt;
 use uuid::Uuid;
 
+/// Runs every test against both databases.
+macro_rules! tests {
+    ($($name:ident),* $(,)?) => {
+        mod postgres {
+            $(#[tokio::test]
+            async fn $name() {
+                super::$name(super::TestDb::postgres().await).await;
+            })*
+        }
+        mod sqlite {
+            $(#[tokio::test]
+            async fn $name() {
+                super::$name(super::TestDb::sqlite().await).await;
+            })*
+        }
+    };
+}
+
+tests![
+    bundled_articles_work_end_to_end,
+    every_field_type_round_trips,
+    bad_requests_get_json_errors,
+    migrations_are_additive_and_repeatable,
+    pending_lists_migrations_without_applying_them,
+    refuses_unsafe_migrations,
+    replicas_can_start_together,
+    timestamps_can_be_enabled_later,
+];
+
 struct TestDb {
-    pool: PgPool,
-    schema: String,
+    database: Database,
+    /// The PostgreSQL schema, or the directory of the SQLite file.
+    location: String,
 }
 
 impl TestDb {
-    async fn new() -> Self {
+    async fn postgres() -> Self {
         let url = env::var("FERRO_TEST_DATABASE_URL")
             .unwrap_or_else(|_| "postgres://localhost/ferro_test".into());
         let schema = format!("test_{}", Uuid::new_v4().simple());
@@ -43,22 +75,55 @@ impl TestDb {
             .max_connections(4)
             .connect_with(options)
             .await
-            .expect("tests need PostgreSQL, see FERRO_TEST_DATABASE_URL");
-        let db = Self { pool, schema };
-        db.execute(&format!("CREATE SCHEMA {}", db.schema)).await;
+            .expect("these tests need PostgreSQL, see FERRO_TEST_DATABASE_URL");
+        let db = Self {
+            database: Database::Postgres(pool),
+            location: schema,
+        };
+        db.execute(&format!("CREATE SCHEMA {}", db.location)).await;
         db
     }
 
+    async fn sqlite() -> Self {
+        let dir = format!("{}/{}", env!("CARGO_TARGET_TMPDIR"), Uuid::new_v4());
+        fs::create_dir_all(&dir).unwrap();
+        let url = format!("sqlite://{dir}/test.db");
+        Self {
+            database: Database::connect(&url).await.unwrap(),
+            location: dir,
+        }
+    }
+
     async fn execute(&self, sql: &str) {
-        sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
-            .execute(&self.pool)
-            .await
-            .unwrap();
+        let sql = AssertSqlSafe(sql.to_owned());
+        match &self.database {
+            Database::Postgres(pool) => {
+                sqlx::raw_sql(sql).execute(pool).await.unwrap();
+            }
+            Database::Sqlite(pool) => {
+                sqlx::raw_sql(sql).execute(pool).await.unwrap();
+            }
+        }
+    }
+
+    async fn fetch_string(&self, sql: &'static str) -> String {
+        match &self.database {
+            Database::Postgres(pool) => sqlx::query_scalar(sql).fetch_one(pool).await.unwrap(),
+            Database::Sqlite(pool) => sqlx::query_scalar(sql).fetch_one(pool).await.unwrap(),
+        }
     }
 
     async fn drop(self) {
-        self.execute(&format!("DROP SCHEMA {} CASCADE", self.schema))
-            .await;
+        match &self.database {
+            Database::Postgres(_) => {
+                self.execute(&format!("DROP SCHEMA {} CASCADE", self.location))
+                    .await;
+            }
+            Database::Sqlite(pool) => {
+                pool.close().await;
+                fs::remove_dir_all(&self.location).unwrap();
+            }
+        }
     }
 
     async fn migrate(&self, attributes: Value) -> anyhow::Result<Router> {
@@ -73,9 +138,9 @@ impl TestDb {
     }
 
     async fn app(&self, registry: SchemaRegistry) -> anyhow::Result<Router> {
-        migrator::migrate(&self.pool, &registry).await?;
+        migrator::migrate(&self.database, &registry).await?;
         Ok(api::router(AppState {
-            pool: self.pool.clone(),
+            database: self.database.clone(),
             registry: Arc::new(RwLock::new(registry)),
         }))
     }
@@ -100,9 +165,7 @@ async fn post(app: &Router, uri: &str, payload: Value) -> (StatusCode, Value) {
     send(app, request).await
 }
 
-#[tokio::test]
-async fn bundled_articles_work_end_to_end() {
-    let db = TestDb::new().await;
+async fn bundled_articles_work_end_to_end(db: TestDb) {
     let app = db
         .app(SchemaRegistry::load("schemas".as_ref()).unwrap())
         .await
@@ -141,9 +204,7 @@ async fn bundled_articles_work_end_to_end() {
     db.drop().await;
 }
 
-#[tokio::test]
-async fn every_field_type_round_trips() {
-    let db = TestDb::new().await;
+async fn every_field_type_round_trips(db: TestDb) {
     let app = db
         .migrate(json!({
             "string": {"type": "string"},
@@ -201,9 +262,7 @@ async fn every_field_type_round_trips() {
     db.drop().await;
 }
 
-#[tokio::test]
-async fn bad_requests_get_json_errors() {
-    let db = TestDb::new().await;
+async fn bad_requests_get_json_errors(db: TestDb) {
     let app = db
         .migrate(json!({"name": {"type": "string", "required": true}}))
         .await
@@ -244,9 +303,7 @@ async fn bad_requests_get_json_errors() {
     db.drop().await;
 }
 
-#[tokio::test]
-async fn migrations_are_additive_and_repeatable() {
-    let db = TestDb::new().await;
+async fn migrations_are_additive_and_repeatable(db: TestDb) {
     let before = json!({"name": {"type": "string"}, "old": {"type": "string", "required": true}});
     let app = db.migrate(before.clone()).await.unwrap();
     let _ = db.migrate(before).await.unwrap();
@@ -281,40 +338,31 @@ async fn migrations_are_additive_and_repeatable() {
         .unwrap();
     let (status, _) = post(&app, "/api/things", json!({"name": "a"})).await;
     assert_eq!(status, StatusCode::CREATED);
-    let old: String = sqlx::query_scalar("SELECT old FROM things WHERE id = 1")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
+    let old: String = db.fetch_string("SELECT old FROM things WHERE id = 1").await;
     assert_eq!(old, "kept");
     db.drop().await;
 }
 
-#[tokio::test]
-async fn pending_lists_migrations_without_applying_them() {
-    let db = TestDb::new().await;
+async fn pending_lists_migrations_without_applying_them(db: TestDb) {
     let registry = SchemaRegistry::load("schemas".as_ref()).unwrap();
-    let mut conn = db.pool.acquire().await.unwrap();
 
-    let pending = migrator::pending(&mut conn, &registry).await.unwrap();
+    let pending = migrator::pending(&db.database, &registry).await.unwrap();
     assert!(
         pending
             .iter()
             .any(|s| s.contains("CREATE TABLE \"articles\""))
     );
     // Nothing was applied, so the answer is the same.
-    let again = migrator::pending(&mut conn, &registry).await.unwrap();
+    let again = migrator::pending(&db.database, &registry).await.unwrap();
     assert_eq!(again, pending);
 
-    migrator::migrate(&db.pool, &registry).await.unwrap();
-    let pending = migrator::pending(&mut conn, &registry).await.unwrap();
+    migrator::migrate(&db.database, &registry).await.unwrap();
+    let pending = migrator::pending(&db.database, &registry).await.unwrap();
     assert_eq!(pending, Vec::<String>::new());
-    drop(conn);
     db.drop().await;
 }
 
-#[tokio::test]
-async fn refuses_unsafe_migrations() {
-    let db = TestDb::new().await;
+async fn refuses_unsafe_migrations(db: TestDb) {
     db.execute("CREATE TABLE things (id integer)").await;
     let error = db
         .migrate(json!({"a": {"type": "string"}}))
@@ -332,9 +380,7 @@ async fn refuses_unsafe_migrations() {
     db.drop().await;
 }
 
-#[tokio::test]
-async fn replicas_can_start_together() {
-    let db = TestDb::new().await;
+async fn replicas_can_start_together(db: TestDb) {
     let attributes = json!({"a": {"type": "string", "unique": true}});
     let (x, y, z) = tokio::join!(
         db.migrate(attributes.clone()),
@@ -344,5 +390,38 @@ async fn replicas_can_start_together() {
     for result in [x, y, z] {
         let _ = result.unwrap();
     }
+    db.drop().await;
+}
+
+async fn timestamps_can_be_enabled_later(db: TestDb) {
+    let registry = |timestamps: bool| {
+        let source = json!({
+            "collectionName": "things",
+            "singularName": "thing",
+            "displayName": "Thing",
+            "options": {"timestamps": timestamps},
+            "attributes": {"a": {"type": "string"}},
+        });
+        SchemaRegistry::new([parser::parse(&source.to_string()).unwrap()]).unwrap()
+    };
+    let app = db.app(registry(false)).await.unwrap();
+    // Without timestamps, an empty entry has no columns to insert at all.
+    let (status, body) = post(&app, "/api/things", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let app = db.app(registry(true)).await.unwrap();
+    let (status, body) = post(&app, "/api/things", json!({"a": "x"})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (_, body) = get(&app, "/api/things").await;
+    for entry in body["data"].as_array().unwrap() {
+        for name in ["created_at", "updated_at"] {
+            let time = entry[name].as_str().unwrap();
+            assert!(time.parse::<DateTime<Utc>>().is_ok(), "{time}");
+        }
+    }
+
+    let app = db.app(registry(false)).await.unwrap();
+    let (status, body) = post(&app, "/api/things", json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
     db.drop().await;
 }

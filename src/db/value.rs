@@ -1,11 +1,11 @@
-//! Conversions between JSON and PostgreSQL column values.
+//! Conversions between JSON and column values.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use sea_query::Value as SqlValue;
 use serde_json::Value;
-use sqlx::{Row, postgres::PgRow};
+use sqlx::{Row, postgres::PgRow, sqlite::SqliteRow};
 
 use crate::schema::FieldType;
 
@@ -20,7 +20,9 @@ pub fn to_sql(kind: FieldType, value: &Value) -> Result<SqlValue> {
         | FieldType::Email
         | FieldType::Uid
         | FieldType::Enumeration => {
-            SqlValue::String(convert(value, |v| v.as_str().map(Into::into))?)
+            // PostgreSQL has no NUL in text; SQLite would truncate it in places.
+            let text = |v: &Value| v.as_str().filter(|s| !s.contains('\0')).map(Into::into);
+            SqlValue::String(convert(value, text)?)
         }
         FieldType::Integer => SqlValue::Int(convert(value, |v| {
             as_i64(v).and_then(|n| n.try_into().ok())
@@ -63,39 +65,100 @@ fn as_decimal(value: &Value) -> Option<Decimal> {
         .ok()
 }
 
-pub fn from_row(kind: FieldType, row: &PgRow, column: &str) -> sqlx::Result<Value> {
-    Ok(match kind {
-        FieldType::String
-        | FieldType::Text
-        | FieldType::RichText
-        | FieldType::Email
-        | FieldType::Uid
-        | FieldType::Enumeration => row.try_get::<Option<String>, _>(column)?.into(),
-        FieldType::Integer => row.try_get::<Option<i32>, _>(column)?.into(),
-        FieldType::BigInteger => row.try_get::<Option<i64>, _>(column)?.into(),
-        FieldType::Float => row.try_get::<Option<f64>, _>(column)?.into(),
-        FieldType::Decimal => row
-            .try_get::<Option<Decimal>, _>(column)?
-            .and_then(|d| d.to_f64())
-            .into(),
-        FieldType::Boolean => row.try_get::<Option<bool>, _>(column)?.into(),
-        FieldType::Date => row
-            .try_get::<Option<NaiveDate>, _>(column)?
-            .map(|d| d.to_string())
-            .into(),
-        FieldType::DateTime => timestamp(row, column)?,
-        FieldType::Json => row
-            .try_get::<Option<Value>, _>(column)?
-            .unwrap_or(Value::Null),
-        FieldType::Relation => unreachable!("relations are not columns"),
-    })
+/// Rewrites a value from [`to_sql`] as `SQLite` stores it. `SQLite` has no
+/// decimal, timestamp or JSON type.
+pub fn for_sqlite(value: SqlValue) -> SqlValue {
+    match value {
+        // Nothing is lost: JSON numbers are already parsed as doubles.
+        SqlValue::Decimal(value) => SqlValue::Double(value.and_then(|d| d.to_f64())),
+        // One fixed-width format, so that text order is time order.
+        SqlValue::ChronoDateTimeUtc(value) => {
+            SqlValue::String(value.map(|t| t.to_rfc3339_opts(SecondsFormat::Micros, true)))
+        }
+        SqlValue::Json(value) => SqlValue::String(value.map(|v| v.to_string())),
+        other => other,
+    }
 }
 
-pub fn timestamp(row: &PgRow, column: &str) -> sqlx::Result<Value> {
-    Ok(row
-        .try_get::<Option<DateTime<Utc>>, _>(column)?
-        .map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true))
-        .into())
+/// Reads columns back as JSON.
+pub trait EntryRow: Row {
+    fn json(&self, kind: FieldType, column: &str) -> sqlx::Result<Value>;
+    fn timestamp(&self, column: &str) -> sqlx::Result<Value>;
+}
+
+impl EntryRow for PgRow {
+    fn json(&self, kind: FieldType, column: &str) -> sqlx::Result<Value> {
+        Ok(match kind {
+            FieldType::String
+            | FieldType::Text
+            | FieldType::RichText
+            | FieldType::Email
+            | FieldType::Uid
+            | FieldType::Enumeration => self.try_get::<Option<String>, _>(column)?.into(),
+            FieldType::Integer => self.try_get::<Option<i32>, _>(column)?.into(),
+            FieldType::BigInteger => self.try_get::<Option<i64>, _>(column)?.into(),
+            FieldType::Float => self.try_get::<Option<f64>, _>(column)?.into(),
+            FieldType::Decimal => self
+                .try_get::<Option<Decimal>, _>(column)?
+                .and_then(|d| d.to_f64())
+                .into(),
+            FieldType::Boolean => self.try_get::<Option<bool>, _>(column)?.into(),
+            FieldType::Date => self
+                .try_get::<Option<NaiveDate>, _>(column)?
+                .map(|d| d.to_string())
+                .into(),
+            FieldType::DateTime => self.timestamp(column)?,
+            FieldType::Json => self
+                .try_get::<Option<Value>, _>(column)?
+                .unwrap_or(Value::Null),
+            FieldType::Relation => unreachable!("relations are not columns"),
+        })
+    }
+
+    fn timestamp(&self, column: &str) -> sqlx::Result<Value> {
+        Ok(format_timestamp(self.try_get(column)?))
+    }
+}
+
+impl EntryRow for SqliteRow {
+    fn json(&self, kind: FieldType, column: &str) -> sqlx::Result<Value> {
+        Ok(match kind {
+            FieldType::String
+            | FieldType::Text
+            | FieldType::RichText
+            | FieldType::Email
+            | FieldType::Uid
+            | FieldType::Enumeration
+            | FieldType::Date => self.try_get::<Option<String>, _>(column)?.into(),
+            FieldType::Integer | FieldType::BigInteger => {
+                self.try_get::<Option<i64>, _>(column)?.into()
+            }
+            FieldType::Float | FieldType::Decimal => self.try_get::<Option<f64>, _>(column)?.into(),
+            FieldType::Boolean => self.try_get::<Option<bool>, _>(column)?.into(),
+            FieldType::DateTime => self.timestamp(column)?,
+            FieldType::Json => self
+                .try_get::<Option<Value>, _>(column)?
+                .unwrap_or(Value::Null),
+            FieldType::Relation => unreachable!("relations are not columns"),
+        })
+    }
+
+    fn timestamp(&self, column: &str) -> sqlx::Result<Value> {
+        let time = self
+            .try_get::<Option<String>, _>(column)?
+            .map(|text| text.parse())
+            .transpose()
+            .map_err(|error| sqlx::Error::ColumnDecode {
+                index: column.into(),
+                source: Box::new(error),
+            })?;
+        Ok(format_timestamp(time))
+    }
+}
+
+fn format_timestamp(time: Option<DateTime<Utc>>) -> Value {
+    time.map(|t| t.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .into()
 }
 
 #[cfg(test)]

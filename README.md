@@ -1,7 +1,8 @@
 # Ferro
 
-A file-based headless CMS in Rust. Each `schemas/*.json` file becomes a PostgreSQL
-table and a REST endpoint. See [project.md](project.md) for the design and roadmap.
+A file-based headless CMS in Rust. Each `schemas/*.json` file becomes a
+database table and a REST endpoint. Entries are stored in SQLite by default, or in
+PostgreSQL. See [project.md](project.md) for the design and roadmap.
 
 **Status:** Phase 1. Entries can be created, listed and fetched. There is no
 authentication yet, so do not expose the server publicly.
@@ -9,7 +10,8 @@ authentication yet, so do not expose the server publicly.
 ## Prerequisites
 
 - **Rust 1.94 or newer**, with a C compiler, to build Ferro
-- **PostgreSQL**, either through Docker (recommended) or your own server
+- Optionally **PostgreSQL**; without it, Ferro uses a local SQLite file. See
+  [Databases](#databases)
 
 ### Rust on macOS and Linux
 
@@ -49,32 +51,6 @@ cargo --version
 
 If it is older, run `rustup update stable`.
 
-### PostgreSQL
-
-With Docker, install [Docker Desktop](https://docs.docker.com/get-started/get-docker/),
-[OrbStack](https://orbstack.dev) (macOS) or Docker Engine with the Compose plugin, and
-start it. On Windows, use Docker Desktop with its default WSL 2 backend and Linux
-containers: `winget install --id Docker.DockerDesktop -e`. New projects include a `docker-compose.yml` that runs PostgreSQL 16 on port
-5433. Check that Docker is running:
-
-```sh
-docker info
-docker compose version
-```
-
-Without Docker, create a database on your own server. You will point `DATABASE_URL` at
-it in the quick start:
-
-```sh
-createdb my_blog
-```
-
-On Windows, `createdb` is in PostgreSQL's `bin` folder, which is usually not on the PATH:
-
-```powershell
-& "C:\Program Files\PostgreSQL\16\bin\createdb.exe" -U postgres my_blog
-```
-
 ## Quick start
 
 Ferro is not published yet, so install it from a checkout of this repository:
@@ -89,7 +65,6 @@ These commands are the same in PowerShell. Then create a project anywhere:
 ```sh
 ferro new my-blog
 cd my-blog
-docker compose up -d --wait   # without Docker, set DATABASE_URL in .env instead
 ferro start
 ```
 
@@ -109,6 +84,54 @@ Invoke-RestMethod http://localhost:3000/api/articles -Method Post -ContentType "
 Invoke-RestMethod "http://localhost:3000/api/articles?pagination[page]=1&pagination[pageSize]=10"
 ```
 
+## Databases
+
+`DATABASE_URL` selects the database:
+
+| URL | Database |
+| :--- | :--- |
+| not set | SQLite, in `ferro.db` in the working directory |
+| `sqlite://path/to/file.db` | SQLite, in that file; created if missing |
+| `postgres://user:password@host/name` | PostgreSQL |
+
+SQLite needs no setup and suits development and single-server sites. Use PostgreSQL to
+run several servers against one database. If `DATABASE_URL` points at a PostgreSQL that
+cannot be reached, Ferro stops with an error; it never falls back to SQLite. Entries are
+not copied when you switch.
+
+### PostgreSQL
+
+Uncomment `DATABASE_URL` in the project's `.env`, which matches the bundled
+`docker-compose.yml`, then run:
+
+```sh
+docker compose up -d --wait
+ferro start
+```
+
+For this, first install [Docker Desktop](https://docs.docker.com/get-started/get-docker/),
+[OrbStack](https://orbstack.dev) (macOS) or Docker Engine with the Compose plugin, and
+start it. On Windows, use Docker Desktop with its default WSL 2 backend and Linux
+containers: `winget install --id Docker.DockerDesktop -e`. The bundled file runs
+PostgreSQL 16 on port 5433. Check that Docker is running:
+
+```sh
+docker info
+docker compose version
+```
+
+Without Docker, create a database on your own server and point `DATABASE_URL` at it:
+
+```sh
+createdb my_blog
+```
+
+On Windows, `createdb` is in PostgreSQL's `bin` folder, which is usually not on the PATH:
+
+```powershell
+& "C:\Program Files\PostgreSQL\16\bin\createdb.exe" -U postgres my_blog
+```
+
 ## Commands
 
 | Command | |
@@ -123,7 +146,7 @@ Settings can be flags, environment variables or lines in `.env`, in that order:
 
 | Flag | Variable | Default |
 | :--- | :--- | :--- |
-| `--database-url` | `DATABASE_URL` | required |
+| `--database-url` | `DATABASE_URL` | `sqlite://ferro.db` |
 | `--schemas-dir` | `FERRO_SCHEMAS_DIR` | `./schemas` |
 | `--host` | `FERRO_HOST` | `127.0.0.1` |
 | `--port` | `FERRO_PORT` | `3000` |
@@ -141,11 +164,11 @@ drop either, never change a column's type, and never touch a table Ferro did not
 ## Development
 
 ```sh
-createdb ferro_dev
-DATABASE_URL=postgres://localhost/ferro_dev cargo run -- start
+cargo run -- start       # uses ./ferro.db
 
 createdb ferro_test
-cargo test
+cargo test               # runs the integration tests on both databases
+cargo test sqlite        # without PostgreSQL
 ```
 
-Set `FERRO_TEST_DATABASE_URL` to test against a different database.
+Set `FERRO_TEST_DATABASE_URL` to test against a different PostgreSQL database.

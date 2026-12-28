@@ -16,10 +16,7 @@ use crate::{
         query_engine::{self, Page},
         value,
     },
-    schema::{
-        CollectionSchema, FieldType, parser::unique_index_name, registry::Collection,
-        validator::FieldError,
-    },
+    schema::{CollectionSchema, FieldType, registry::Collection, validator::FieldError},
 };
 
 const DEFAULT_PAGE_SIZE: u32 = 25;
@@ -33,7 +30,7 @@ pub async fn list(
 ) -> Result<Json<Value>, ApiError> {
     let collection = lookup(&state, &collection)?;
     let page = parse_page(&params)?;
-    let (entries, total) = query_engine::list(&state.pool, &collection.schema, page).await?;
+    let (entries, total) = query_engine::list(&state.database, &collection.schema, page).await?;
     Ok(Json(json!({
         "data": entries,
         "meta": {
@@ -53,7 +50,7 @@ pub async fn find(
 ) -> Result<Json<Value>, ApiError> {
     let collection = lookup(&state, &collection)?;
     let id = id.parse().map_err(|_| ApiError::NotFound)?;
-    let entry = query_engine::find(&state.pool, &collection.schema, id)
+    let entry = query_engine::find(&state.database, &collection.schema, id)
         .await?
         .ok_or(ApiError::NotFound)?;
     Ok(Json(json!({ "data": entry })))
@@ -81,16 +78,13 @@ pub async fn create(
     let mut attempt = 1;
     loop {
         let values = to_columns(schema, &payload)?;
-        let error = match query_engine::insert(&state.pool, schema, values).await {
+        let error = match query_engine::insert(&state.database, schema, values).await {
             Ok(entry) => return Ok((StatusCode::CREATED, Json(json!({ "data": entry })))),
             Err(error) => error,
         };
         // Two entries may share a title; only uids the client chose can conflict.
         let clash = generated.iter().find(|(name, _)| {
-            let index = unique_index_name(&schema.collection_name, name);
-            error
-                .as_database_error()
-                .is_some_and(|e| e.is_unique_violation() && e.constraint() == Some(&index))
+            query_engine::is_unique_violation(&error, &schema.collection_name, name)
         });
         match clash {
             Some((name, base)) if attempt < MAX_INSERT_ATTEMPTS => {

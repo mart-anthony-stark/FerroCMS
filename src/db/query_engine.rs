@@ -1,14 +1,19 @@
 //! Builds and runs parameterised SQL for a collection.
 
 use sea_query::{
-    Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, Value as SqlValue,
+    Alias, Expr, ExprTrait, Func, Order, PostgresQueryBuilder, Query, SqliteQueryBuilder,
+    Value as SqlValue,
 };
 use sea_query_sqlx::SqlxBinder;
 use serde_json::{Map, Value};
-use sqlx::{AssertSqlSafe, PgPool, Row, postgres::PgRow};
+use sqlx::{AssertSqlSafe, ColumnIndex, Decode, Type};
 
-use super::value;
-use crate::schema::CollectionSchema;
+use super::{
+    Database,
+    value::{self, EntryRow},
+};
+use crate::schema::{CollectionSchema, parser::unique_index_name};
+use chrono::Utc;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Page {
@@ -17,10 +22,21 @@ pub struct Page {
 }
 
 pub async fn insert(
-    pool: &PgPool,
+    database: &Database,
     schema: &CollectionSchema,
-    values: Vec<(String, SqlValue)>,
+    mut values: Vec<(String, SqlValue)>,
 ) -> sqlx::Result<Value> {
+    if matches!(database, Database::Sqlite(_)) {
+        // Timestamp columns added by a migration cannot have a default here.
+        if schema.options.timestamps {
+            let now = SqlValue::ChronoDateTimeUtc(Some(Utc::now()));
+            values.push(("created_at".into(), now.clone()));
+            values.push(("updated_at".into(), now));
+        }
+        for (_, value) in &mut values {
+            *value = value::for_sqlite(value.clone());
+        }
+    }
     let (columns, values): (Vec<_>, Vec<_>) = values
         .into_iter()
         .map(|(name, value)| (Alias::new(name), Expr::val(value)))
@@ -34,60 +50,100 @@ pub async fn insert(
     } else {
         query.columns(columns).values_panic(values);
     }
-    let (sql, args) = query.build_sqlx(PostgresQueryBuilder);
-    let row = sqlx::query_with(AssertSqlSafe(sql), args)
-        .fetch_one(pool)
-        .await?;
-    decode(schema, &row)
+    fetch(database, schema, &query)
+        .await?
+        .pop()
+        .ok_or(sqlx::Error::RowNotFound)
 }
 
 pub async fn find(
-    pool: &PgPool,
+    database: &Database,
     schema: &CollectionSchema,
     id: i64,
 ) -> sqlx::Result<Option<Value>> {
-    let (sql, args) = Query::select()
+    let query = Query::select()
         .columns(selected_columns(schema))
         .from(Alias::new(&schema.collection_name))
         .and_where(Expr::col(Alias::new("id")).eq(id))
-        .build_sqlx(PostgresQueryBuilder);
-    sqlx::query_with(AssertSqlSafe(sql), args)
-        .fetch_optional(pool)
-        .await?
-        .map(|row| decode(schema, &row))
-        .transpose()
+        .take();
+    Ok(fetch(database, schema, &query).await?.pop())
 }
 
 /// Returns one page of entries, oldest first, and the total number of entries.
 pub async fn list(
-    pool: &PgPool,
+    database: &Database,
     schema: &CollectionSchema,
     page: Page,
 ) -> sqlx::Result<(Vec<Value>, i64)> {
     let table = Alias::new(&schema.collection_name);
-    let (sql, args) = Query::select()
+    let query = Query::select()
         .columns(selected_columns(schema))
         .from(table.clone())
         .order_by(Alias::new("id"), Order::Asc)
         .limit(page.size.into())
         .offset(u64::from(page.number - 1) * u64::from(page.size))
-        .build_sqlx(PostgresQueryBuilder);
-    let (count_sql, count_args) = Query::select()
+        .take();
+    let count = Query::select()
         .expr(Func::count(Expr::col(Alias::new("id"))))
         .from(table)
-        .build_sqlx(PostgresQueryBuilder);
+        .take();
 
-    let rows = sqlx::query_with(AssertSqlSafe(sql), args)
-        .fetch_all(pool)
-        .await?;
-    let total = sqlx::query_scalar_with(AssertSqlSafe(count_sql), count_args)
-        .fetch_one(pool)
-        .await?;
-    let entries = rows
-        .iter()
-        .map(|row| decode(schema, row))
-        .collect::<sqlx::Result<_>>()?;
+    let entries = fetch(database, schema, &query).await?;
+    let total = match database {
+        Database::Postgres(pool) => {
+            let (sql, args) = count.build_sqlx(PostgresQueryBuilder);
+            sqlx::query_scalar_with(AssertSqlSafe(sql), args)
+                .fetch_one(pool)
+                .await?
+        }
+        Database::Sqlite(pool) => {
+            let (sql, args) = count.build_sqlx(SqliteQueryBuilder);
+            sqlx::query_scalar_with(AssertSqlSafe(sql), args)
+                .fetch_one(pool)
+                .await?
+        }
+    };
     Ok((entries, total))
+}
+
+/// Whether `error` means that this attribute's value is already in use.
+pub fn is_unique_violation(error: &sqlx::Error, collection: &str, attribute: &str) -> bool {
+    let Some(error) = error.as_database_error() else {
+        return false;
+    };
+    if !error.is_unique_violation() {
+        return false;
+    }
+    match error.constraint() {
+        Some(index) => index == unique_index_name(collection, attribute),
+        // SQLite names the column instead of the index, and only in the message.
+        None => error.message() == format!("UNIQUE constraint failed: {collection}.{attribute}"),
+    }
+}
+
+/// Runs a query to completion. An SQLite `INSERT ... RETURNING` only commits
+/// once every row is read, so inserts must not stop at the first one.
+async fn fetch(
+    database: &Database,
+    schema: &CollectionSchema,
+    query: &impl SqlxBinder,
+) -> sqlx::Result<Vec<Value>> {
+    match database {
+        Database::Postgres(pool) => {
+            let (sql, args) = query.build_sqlx(PostgresQueryBuilder);
+            let rows = sqlx::query_with(AssertSqlSafe(sql), args)
+                .fetch_all(pool)
+                .await?;
+            rows.iter().map(|row| decode(schema, row)).collect()
+        }
+        Database::Sqlite(pool) => {
+            let (sql, args) = query.build_sqlx(SqliteQueryBuilder);
+            let rows = sqlx::query_with(AssertSqlSafe(sql), args)
+                .fetch_all(pool)
+                .await?;
+            rows.iter().map(|row| decode(schema, row)).collect()
+        }
+    }
 }
 
 fn selected_columns(schema: &CollectionSchema) -> Vec<Alias> {
@@ -103,15 +159,19 @@ fn selected_columns(schema: &CollectionSchema) -> Vec<Alias> {
         .collect()
 }
 
-fn decode(schema: &CollectionSchema, row: &PgRow) -> sqlx::Result<Value> {
+fn decode<R: EntryRow>(schema: &CollectionSchema, row: &R) -> sqlx::Result<Value>
+where
+    for<'a> &'a str: ColumnIndex<R>,
+    for<'a> i64: Decode<'a, R::Database> + Type<R::Database>,
+{
     let mut entry = Map::new();
     entry.insert("id".into(), row.try_get::<i64, _>("id")?.into());
     for (name, attr) in schema.columns() {
-        entry.insert(name.into(), value::from_row(attr.kind, row, name)?);
+        entry.insert(name.into(), row.json(attr.kind, name)?);
     }
     if schema.options.timestamps {
         for name in ["created_at", "updated_at"] {
-            entry.insert(name.into(), value::timestamp(row, name)?);
+            entry.insert(name.into(), row.timestamp(name)?);
         }
     }
     Ok(Value::Object(entry))

@@ -13,8 +13,13 @@ pub struct SchemaConfig {
 
 #[derive(Debug, Args)]
 pub struct DatabaseConfig {
-    /// `PostgreSQL` connection string, e.g. <postgres://user:password@localhost/ferro>
-    #[arg(long, env = "DATABASE_URL", hide_env_values = true)]
+    /// `SQLite` file, or `PostgreSQL` as in <postgres://user:password@localhost/ferro>
+    #[arg(
+        long,
+        env = "DATABASE_URL",
+        hide_env_values = true,
+        default_value = "sqlite://ferro.db"
+    )]
     pub database_url: String,
 }
 

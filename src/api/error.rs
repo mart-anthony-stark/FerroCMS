@@ -35,9 +35,10 @@ impl From<sqlx::Error> for ApiError {
             return Self::Conflict("a unique value is already in use".into());
         }
         // Class 22 (data exception) covers values JSON allows but PostgreSQL does
-        // not, such as NUL in text; 54000 is a unique value too large to index.
+        // not, such as NUL in JSON; 54000 is a unique value too large to index. SQLite
+        // codes are shorter than these five characters.
         match db.code().as_deref() {
-            Some(code) if code.starts_with("22") || code == "54000" => {
+            Some(code) if (code.len() == 5 && code.starts_with("22")) || code == "54000" => {
                 Self::BadRequest("a value cannot be stored by the database".into())
             }
             _ => Self::Internal(error),

@@ -2,3 +2,6 @@ target/
 .env
 .omc/
 project.md
+*.db
+*.db-shm
+*.db-wal

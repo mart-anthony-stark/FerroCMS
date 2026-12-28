@@ -9,13 +9,9 @@ use clap::{Parser, Subcommand};
 use ferro::{
     api::{self, AppState},
     config::{DatabaseConfig, SchemaConfig, ServerConfig},
-    db::migrator,
+    db::{Database, migrator},
     scaffold,
     schema::registry::SchemaRegistry,
-};
-use sqlx::{
-    Connection, PgConnection, PgPool,
-    postgres::{PgConnectOptions, PgPoolOptions},
 };
 use tokio::signal;
 use tracing_subscriber::EnvFilter;
@@ -106,8 +102,8 @@ fn new(path: &Path) -> Result<()> {
     scaffold::create(path)?;
     println!(
         "Created a Ferro project in {}\n\nNext, in that directory:\n  \
-         docker compose up -d --wait   # or set DATABASE_URL in .env\n  \
-         ferro start",
+         ferro start\n\n\
+         Entries are stored in ferro.db (SQLite). To use PostgreSQL, set DATABASE_URL in .env.",
         path.display()
     );
     Ok(())
@@ -115,11 +111,12 @@ fn new(path: &Path) -> Result<()> {
 
 async fn migrate(schemas: &SchemaConfig, database: &DatabaseConfig, dry_run: bool) -> Result<()> {
     let registry = SchemaRegistry::load(&schemas.schemas_dir)?;
-    let pool = connect(database).await?;
     if !dry_run {
-        return migrator::migrate(&pool, &registry).await;
+        let database = Database::connect(&database.database_url).await?;
+        return migrator::migrate(&database, &registry).await;
     }
-    let statements = migrator::pending(&mut *pool.acquire().await?, &registry).await?;
+    let database = Database::connect_read_only(&database.database_url).await?;
+    let statements = migrator::pending(&database, &registry).await?;
     if statements.is_empty() {
         tracing::info!("database is up to date");
     }
@@ -136,11 +133,11 @@ async fn start(
 ) -> Result<()> {
     let registry = SchemaRegistry::load(&schemas.schemas_dir)?;
     tracing::info!(collections = registry.len(), "schemas loaded");
-    let pool = connect(database).await?;
-    migrator::migrate(&pool, &registry).await?;
+    let database = Database::connect(&database.database_url).await?;
+    migrator::migrate(&database, &registry).await?;
 
     let app = api::router(AppState {
-        pool,
+        database,
         registry: Arc::new(RwLock::new(registry)),
     });
     let listener = tokio::net::TcpListener::bind((server.host, server.port))
@@ -151,21 +148,6 @@ async fn start(
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
-}
-
-async fn connect(database: &DatabaseConfig) -> Result<PgPool> {
-    let options: PgConnectOptions = database
-        .database_url
-        .parse()
-        .context("DATABASE_URL is not a valid PostgreSQL URL")?;
-    // The pool retries refused connections until it times out, hiding the cause.
-    // One direct connection first reports the real problem immediately.
-    PgConnection::connect_with(&options)
-        .await
-        .context("could not connect to PostgreSQL")?
-        .close()
-        .await?;
-    Ok(PgPoolOptions::new().connect_with(options).await?)
 }
 
 async fn shutdown_signal() {
