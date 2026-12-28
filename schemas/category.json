@@ -1,0 +1,21 @@
+{
+  "collectionName": "categories",
+  "singularName": "category",
+  "displayName": "Category",
+  "attributes": {
+    "name": {
+      "type": "string",
+      "required": true,
+      "unique": true,
+      "maxLength": 80
+    },
+    "slug": {
+      "type": "uid",
+      "targetField": "name",
+      "unique": true
+    },
+    "description": {
+      "type": "text"
+    }
+  }
+}

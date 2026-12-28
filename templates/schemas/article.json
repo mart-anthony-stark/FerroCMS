@@ -1,0 +1,21 @@
+{
+  "collectionName": "articles",
+  "singularName": "article",
+  "displayName": "Article",
+  "attributes": {
+    "title": {
+      "type": "string",
+      "required": true,
+      "maxLength": 160
+    },
+    "slug": {
+      "type": "uid",
+      "targetField": "title",
+      "unique": true
+    },
+    "body": {
+      "type": "richtext",
+      "required": true
+    }
+  }
+}

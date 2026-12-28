@@ -1,0 +1,4 @@
+target/
+.env
+.omc/
+project.md

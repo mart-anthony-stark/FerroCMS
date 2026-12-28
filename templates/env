@@ -1,0 +1,6 @@
+# Matches docker-compose.yml. Use a strong password anywhere but your own machine.
+DATABASE_URL=postgres://ferro:ferro@localhost:5433/ferro
+
+# FERRO_SCHEMAS_DIR=./schemas
+# FERRO_HOST=127.0.0.1
+# FERRO_PORT=3000
